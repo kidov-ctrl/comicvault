@@ -13,7 +13,7 @@ import {
   SkipForward,
 } from 'lucide-react';
 import type { CatalogFile, ReadingMode } from '../types/catalog';
-import { fetchPdfBuffer, resolvePdfDriveId } from '../services/googleDrive';
+import { DriveAuthError, openAndDownloadPdf } from '../services/googleDrive';
 import { formatBytes, formatReadablePath } from '../utils/catalogUtils';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
@@ -32,6 +32,7 @@ interface PdfReaderProps {
   onChangeReadingMode: (mode: ReadingMode) => void;
   onProgressUpdate: (file: CatalogFile, currentPage: number, totalPages: number) => void;
   onOpenChapter: (targetFile: CatalogFile) => void;
+  onAuthExpired?: () => void;
   onClose: () => void;
 }
 
@@ -141,6 +142,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   onChangeReadingMode,
   onProgressUpdate,
   onOpenChapter,
+  onAuthExpired,
   onClose,
 }) => {
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
@@ -191,11 +193,10 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
 
     (async () => {
       try {
-        const driveId = await resolvePdfDriveId(accessToken, rootFolderId, file);
-        const buffer = await fetchPdfBuffer(
+        const buffer = await openAndDownloadPdf(
           accessToken,
-          driveId,
-          file.size,
+          rootFolderId,
+          file,
           (pct, loaded, total) => {
             setDownloadProgress(pct);
             if (total > 0) {
@@ -230,6 +231,10 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         onProgressUpdate(file, clampedPage, numPages);
       } catch (err) {
         if (abortController.signal.aborted) return;
+        if (err instanceof DriveAuthError) {
+          onAuthExpired?.();
+          return;
+        }
         setError(err instanceof Error ? err.message : 'Erro ao abrir arquivo PDF.');
         setLoading(false);
       }

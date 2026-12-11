@@ -13,6 +13,7 @@ interface LibraryViewProps {
   onNavigateFolder: (folderPath: string) => void;
   onOpenFile: (file: CatalogFile) => void;
   onBackHome: () => void;
+  onGoBack?: () => void;
 }
 
 export const LibraryView: React.FC<LibraryViewProps> = ({
@@ -24,6 +25,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onNavigateFolder,
   onOpenFile,
   onBackHome,
+  onGoBack,
 }) => {
   const currentFolder = useMemo<CatalogFolder>(() => {
     return getFolderByPath(catalog.root, currentPath) || catalog.root;
@@ -38,6 +40,10 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   }, [currentPath]);
 
   const handleGoUp = () => {
+    if (onGoBack) {
+      onGoBack();
+      return;
+    }
     if (!currentPath) {
       onBackHome();
       return;

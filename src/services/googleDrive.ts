@@ -3,19 +3,39 @@ import {
   getCachedCatalog,
   getCachedCoverBlob,
   getCachedDriveId,
+  invalidateDrivePathAndAncestors,
   saveCachedCatalog,
   saveCachedCoverBlob,
   saveCachedDriveId,
 } from './db';
+import { getStoredAccessToken, trySilentRefresh } from './googleAuth';
 
 const DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
 const USER_STATE_FILENAME = 'user_state.json';
+const FOLDER_MIME = 'application/vnd.google-apps.folder';
+const SHORTCUT_MIME = 'application/vnd.google-apps.shortcut';
 
 export class DriveAuthError extends Error {
   constructor(message = 'Sessão do Google expirada. Faça login novamente.') {
     super(message);
     this.name = 'DriveAuthError';
+  }
+}
+
+export class DriveNotFoundError extends Error {
+  constructor(message = 'Arquivo ou pasta não encontrado no Google Drive (404).') {
+    super(message);
+    this.name = 'DriveNotFoundError';
+  }
+}
+
+export class DrivePermissionError extends Error {
+  constructor(
+    message = 'Sem permissão de leitura ou download para este item no Google Drive (403).',
+  ) {
+    super(message);
+    this.name = 'DrivePermissionError';
   }
 }
 
@@ -25,9 +45,15 @@ interface DriveFileMeta {
   mimeType?: string;
   modifiedTime?: string;
   size?: string;
+  parents?: string[];
   shortcutDetails?: {
     targetId?: string;
+    targetMimeType?: string;
   };
+}
+
+function resolveEffectiveToken(fallbackToken: string): string {
+  return getStoredAccessToken() || fallbackToken;
 }
 
 async function driveFetch(
@@ -35,11 +61,32 @@ async function driveFetch(
   accessToken: string,
   init: RequestInit = {},
 ): Promise<Response> {
+  const token = resolveEffectiveToken(accessToken);
   const headers = new Headers(init.headers);
-  headers.set('Authorization', `Bearer ${accessToken}`);
-  const res = await fetch(url, { ...init, headers });
+  headers.set('Authorization', `Bearer ${token}`);
+
+  let res = await fetch(url, { ...init, headers });
+
+  if (res.status === 401) {
+    const refreshed = await trySilentRefresh();
+    if (refreshed) {
+      const retryHeaders = new Headers(init.headers);
+      retryHeaders.set('Authorization', `Bearer ${refreshed}`);
+      res = await fetch(url, { ...init, headers: retryHeaders });
+    }
+  }
+
   if (res.status === 401) {
     throw new DriveAuthError();
+  }
+  if (res.status === 404) {
+    throw new DriveNotFoundError();
+  }
+  if (res.status === 403) {
+    const body = await res.text().catch(() => '');
+    throw new DrivePermissionError(
+      `Permissão negada ou download bloqueado no Google Drive (403). ${body ? '' : ''}`.trim(),
+    );
   }
   if (!res.ok) {
     const body = await res.text().catch(() => '');
@@ -56,7 +103,7 @@ export async function findRootFolderByName(
   accessToken: string,
   folderName: string,
 ): Promise<DriveFileMeta | null> {
-  const q = `name = '${escapeDriveQuery(folderName)}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`;
+  const q = `name = '${escapeDriveQuery(folderName)}' and mimeType = '${FOLDER_MIME}' and trashed = false`;
   const params = new URLSearchParams({
     q,
     fields: 'files(id, name, modifiedTime)',
@@ -77,7 +124,10 @@ export async function getFolderMetaById(
     fields: 'id, name, mimeType, modifiedTime',
     supportsAllDrives: 'true',
   });
-  const res = await driveFetch(`${DRIVE_API}/files/${encodeURIComponent(folderId)}?${params}`, accessToken);
+  const res = await driveFetch(
+    `${DRIVE_API}/files/${encodeURIComponent(folderId)}?${params}`,
+    accessToken,
+  );
   return (await res.json()) as DriveFileMeta;
 }
 
@@ -100,13 +150,25 @@ async function findChildByName(
 }
 
 function normalizeLooseName(name: string): string {
-  // Google Drive Desktop no Windows substitui caracteres inválidos (: ? * " < > |) por espaço
   return name
-    .normalize('NFC')
-    .replace(/[:*?"<>|]/g, ' ')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[:*?"<>|\\/_–—-]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
-    .toLocaleLowerCase();
+    .toLowerCase();
+}
+
+function stripPdfExt(name: string): string {
+  return name.trim().replace(/(?:\s*\.pdf)+$/i, '');
+}
+
+function isFolderItem(item: DriveFileMeta): boolean {
+  if (item.mimeType === FOLDER_MIME) return true;
+  if (item.mimeType === SHORTCUT_MIME) {
+    return item.shortcutDetails?.targetMimeType === FOLDER_MIME;
+  }
+  return false;
 }
 
 const inflightFolderLists = new Map<string, Promise<DriveFileMeta[]>>();
@@ -125,7 +187,8 @@ async function listFolderChildren(
     do {
       const params = new URLSearchParams({
         q: `'${escapeDriveQuery(parentId)}' in parents and trashed = false`,
-        fields: 'nextPageToken, files(id, name, mimeType, shortcutDetails(targetId))',
+        fields:
+          'nextPageToken, files(id, name, mimeType, shortcutDetails(targetId, targetMimeType))',
         pageSize: '1000',
         supportsAllDrives: 'true',
         includeItemsFromAllDrives: 'true',
@@ -158,81 +221,178 @@ async function listFolderChildren(
 
 async function findChildResilient(
   accessToken: string,
+  rootFolderId: string,
   parentId: string,
   parentRelPath: string,
   segment: string,
-): Promise<DriveFileMeta | null> {
-  // Para _system/covers (milhares de hashes ASCII), consulta direta por nome é mais rápida
+  expectFolder: boolean,
+): Promise<{ match: DriveFileMeta | null; listedCount: number }> {
   if (parentRelPath.startsWith('_system')) {
-    return findChildByName(accessToken, parentId, segment);
+    const item = await findChildByName(accessToken, parentId, segment);
+    return { match: item, listedCount: item ? 1 : 0 };
   }
 
   const children = await listFolderChildren(accessToken, parentId);
 
-  // Aproveita a listagem única para colocar todos os irmãos em cache no IndexedDB
   await Promise.all(
     children.map((child) => {
       const childRel = parentRelPath ? `${parentRelPath}/${child.name}` : child.name;
       const targetId = child.shortcutDetails?.targetId || child.id;
-      return saveCachedDriveId(childRel, targetId);
+      return saveCachedDriveId(rootFolderId, childRel, targetId);
     }),
   );
 
-  const exact = children.find((c) => c.name === segment);
-  if (exact) return exact;
+  const pickByType = (candidates: DriveFileMeta[]): DriveFileMeta | null => {
+    if (candidates.length === 0) return null;
+    const typed = candidates.find((c) => isFolderItem(c) === expectFolder);
+    return typed ?? candidates[0];
+  };
+
+  const exact = pickByType(children.filter((c) => c.name === segment));
+  if (exact) return { match: exact, listedCount: children.length };
 
   const nfcTarget = segment.normalize('NFC');
-  const nfcMatch = children.find((c) => c.name.normalize('NFC') === nfcTarget);
-  if (nfcMatch) return nfcMatch;
+  const nfcMatch = pickByType(
+    children.filter((c) => c.name.normalize('NFC') === nfcTarget),
+  );
+  if (nfcMatch) return { match: nfcMatch, listedCount: children.length };
 
   const looseTarget = normalizeLooseName(segment);
-  return children.find((c) => normalizeLooseName(c.name) === looseTarget) ?? null;
+  const looseMatch = pickByType(
+    children.filter((c) => normalizeLooseName(c.name) === looseTarget),
+  );
+  if (looseMatch) return { match: looseMatch, listedCount: children.length };
+
+  if (!expectFolder) {
+    const stemTarget = normalizeLooseName(stripPdfExt(segment));
+    const stemMatch = pickByType(
+      children.filter(
+        (c) => !isFolderItem(c) && normalizeLooseName(stripPdfExt(c.name)) === stemTarget,
+      ),
+    );
+    return { match: stemMatch, listedCount: children.length };
+  }
+
+  return { match: null, listedCount: children.length };
+}
+
+/**
+ * Fallback de busca direta na API do Drive pelo nome do arquivo quando a travessia
+ * por pasta falha (ex.: atalhos renomeados ou estrutura divergente).
+ */
+async function fallbackSearchPdfInDrive(
+  accessToken: string,
+  relativePath: string,
+): Promise<string | null> {
+  const segments = relativePath.split('/').filter(Boolean);
+  const fileName = segments[segments.length - 1];
+  const expectedParent = segments.length >= 2 ? segments[segments.length - 2] : '';
+  if (!fileName) return null;
+
+  const stem = stripPdfExt(fileName);
+  const searchToken = stem.slice(0, 40).replace(/'/g, '');
+  const q = `name contains '${escapeDriveQuery(searchToken)}' and mimeType != '${FOLDER_MIME}' and trashed = false`;
+  const params = new URLSearchParams({
+    q,
+    fields: 'files(id, name, parents, mimeType, shortcutDetails(targetId))',
+    pageSize: '25',
+    supportsAllDrives: 'true',
+    includeItemsFromAllDrives: 'true',
+  });
+
+  const res = await driveFetch(`${DRIVE_API}/files?${params}`, accessToken);
+  const data = (await res.json()) as { files?: DriveFileMeta[] };
+  const targetStem = normalizeLooseName(stem);
+  const candidates = (data.files || []).filter(
+    (c) => normalizeLooseName(stripPdfExt(c.name)) === targetStem,
+  );
+
+  if (candidates.length === 0) return null;
+  if (candidates.length === 1 || !expectedParent) {
+    return candidates[0].shortcutDetails?.targetId || candidates[0].id;
+  }
+
+  const normalizedExpectedParent = normalizeLooseName(expectedParent);
+  for (const candidate of candidates) {
+    const parentId = candidate.parents?.[0];
+    if (!parentId) continue;
+    try {
+      const parentMeta = await getFolderMetaById(accessToken, parentId);
+      if (normalizeLooseName(parentMeta.name) === normalizedExpectedParent) {
+        return candidate.shortcutDetails?.targetId || candidate.id;
+      }
+    } catch {
+      // ignora erro ao inspecionar pai
+    }
+  }
+
+  return candidates[0].shortcutDetails?.targetId || candidates[0].id;
 }
 
 /**
  * Resolve um relativePath (ex: "MARVEL INDIVIDUAL/Cable/2018/Capítulo 03.pdf")
- * para o fileId real no Google Drive, usando cache em IndexedDB por segmento.
+ * para o fileId real no Google Drive, usando cache em IndexedDB isolado por raiz.
  */
 export async function resolveRelativePathToDriveId(
   accessToken: string,
   rootFolderId: string,
   relativePath: string,
   knownFileId?: string,
+  options: { skipCache?: boolean } = {},
 ): Promise<string> {
-  if (knownFileId) {
+  if (!options.skipCache && knownFileId) {
     return knownFileId;
   }
 
-  const cached = await getCachedDriveId(relativePath);
-  if (cached) {
-    return cached;
+  if (!options.skipCache) {
+    const cached = await getCachedDriveId(rootFolderId, relativePath);
+    if (cached) {
+      return cached;
+    }
   }
 
   const segments = relativePath.split('/').filter(Boolean);
   let currentParentId = rootFolderId;
   let accumulatedPath = '';
 
-  for (const segment of segments) {
+  for (let i = 0; i < segments.length; i++) {
+    const segment = segments[i];
+    const isLast = i === segments.length - 1;
     const parentRelPath = accumulatedPath;
     accumulatedPath = accumulatedPath ? `${accumulatedPath}/${segment}` : segment;
 
-    const cachedSegmentId = await getCachedDriveId(accumulatedPath);
-    if (cachedSegmentId) {
-      currentParentId = cachedSegmentId;
-      continue;
+    if (!options.skipCache) {
+      const cachedSegmentId = await getCachedDriveId(rootFolderId, accumulatedPath);
+      if (cachedSegmentId) {
+        currentParentId = cachedSegmentId;
+        continue;
+      }
     }
 
-    const child = await findChildResilient(
+    const { match, listedCount } = await findChildResilient(
       accessToken,
+      rootFolderId,
       currentParentId,
       parentRelPath,
       segment,
+      !isLast,
     );
-    if (!child) {
-      throw new Error(`Arquivo ou pasta não encontrado no Drive: ${accumulatedPath}`);
+
+    if (!match) {
+      if (!relativePath.startsWith('_system')) {
+        const fallbackId = await fallbackSearchPdfInDrive(accessToken, relativePath);
+        if (fallbackId) {
+          await saveCachedDriveId(rootFolderId, relativePath, fallbackId);
+          return fallbackId;
+        }
+      }
+      throw new DriveNotFoundError(
+        `Arquivo ou pasta não encontrado no Drive: "${accumulatedPath}" (${listedCount} itens listados na pasta pai).`,
+      );
     }
-    const resolvedId = child.shortcutDetails?.targetId || child.id;
-    await saveCachedDriveId(accumulatedPath, resolvedId);
+
+    const resolvedId = match.shortcutDetails?.targetId || match.id;
+    await saveCachedDriveId(rootFolderId, accumulatedPath, resolvedId);
     currentParentId = resolvedId;
   }
 
@@ -243,8 +403,15 @@ export async function resolvePdfDriveId(
   accessToken: string,
   rootFolderId: string,
   file: CatalogFile,
+  skipCache = false,
 ): Promise<string> {
-  return resolveRelativePathToDriveId(accessToken, rootFolderId, file.relativePath, file.driveFileId);
+  return resolveRelativePathToDriveId(
+    accessToken,
+    rootFolderId,
+    file.relativePath,
+    skipCache ? undefined : file.driveFileId,
+    { skipCache },
+  );
 }
 
 /**
@@ -267,13 +434,13 @@ export async function syncCatalog(
       'Pasta "_system" não encontrada dentro da pasta raiz no Google Drive. Execute o indexador e faça o upload de "_system".',
     );
   }
-  await saveCachedDriveId('_system', systemFolder.id);
+  await saveCachedDriveId(rootFolderId, '_system', systemFolder.id);
 
   const catalogMeta = await findChildByName(accessToken, systemFolder.id, 'catalog.json');
   if (!catalogMeta) {
     throw new Error('Arquivo "_system/catalog.json" não encontrado no Google Drive.');
   }
-  await saveCachedDriveId('_system/catalog.json', catalogMeta.id);
+  await saveCachedDriveId(rootFolderId, '_system/catalog.json', catalogMeta.id);
 
   const remoteModified = catalogMeta.modifiedTime || '';
   if (
@@ -300,7 +467,6 @@ export async function syncCatalog(
   return { catalog: catalogData, fromCache: false };
 }
 
-// Fila e deduplicação em memória para evitar requisições duplicadas de capas
 const inflightCovers = new Map<string, Promise<Blob | null>>();
 
 export async function fetchCoverBlob(
@@ -391,6 +557,29 @@ export async function fetchPdfBuffer(
 
   onProgress?.(100, loaded, loaded);
   return merged.buffer;
+}
+
+/**
+ * Resolve e baixa o PDF com invalidação automática de cache caso um ID salvo retorne 404.
+ */
+export async function openAndDownloadPdf(
+  accessToken: string,
+  rootFolderId: string,
+  file: CatalogFile,
+  onProgress?: (percent: number, loadedBytes: number, totalBytes: number) => void,
+  signal?: AbortSignal,
+): Promise<ArrayBuffer> {
+  const firstId = await resolvePdfDriveId(accessToken, rootFolderId, file, false);
+  try {
+    return await fetchPdfBuffer(accessToken, firstId, file.size, onProgress, signal);
+  } catch (err) {
+    if (err instanceof DriveNotFoundError) {
+      await invalidateDrivePathAndAncestors(rootFolderId, file.relativePath);
+      const freshId = await resolvePdfDriveId(accessToken, rootFolderId, file, true);
+      return await fetchPdfBuffer(accessToken, freshId, file.size, onProgress, signal);
+    }
+    throw err;
+  }
 }
 
 /**

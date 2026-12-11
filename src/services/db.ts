@@ -95,16 +95,56 @@ export async function saveCachedCoverBlob(coverPath: string, blob: Blob): Promis
   });
 }
 
-export async function getCachedDriveId(relativePath: string): Promise<string | undefined> {
-  const record = await idbGet<DriveIdRecord>(STORES.DRIVE_IDS, relativePath);
+function makeScopedDriveKey(rootFolderId: string, relativePath: string): string {
+  return `${rootFolderId}::${relativePath}`;
+}
+
+export async function getCachedDriveId(
+  rootFolderId: string,
+  relativePath: string,
+): Promise<string | undefined> {
+  const record = await idbGet<DriveIdRecord>(
+    STORES.DRIVE_IDS,
+    makeScopedDriveKey(rootFolderId, relativePath),
+  );
   return record?.fileId;
 }
 
-export async function saveCachedDriveId(relativePath: string, fileId: string): Promise<void> {
+export async function saveCachedDriveId(
+  rootFolderId: string,
+  relativePath: string,
+  fileId: string,
+): Promise<void> {
   await idbPut<DriveIdRecord>(STORES.DRIVE_IDS, {
-    relativePath,
+    relativePath: makeScopedDriveKey(rootFolderId, relativePath),
     fileId,
     updatedAt: Date.now(),
+  });
+}
+
+export async function invalidateDrivePathAndAncestors(
+  rootFolderId: string,
+  relativePath: string,
+): Promise<void> {
+  const segments = relativePath.split('/').filter(Boolean);
+  if (segments.length === 0) return;
+
+  const db = await openDatabase();
+  const keysToDelete: string[] = [];
+  let acc = '';
+  for (const seg of segments) {
+    acc = acc ? `${acc}/${seg}` : seg;
+    keysToDelete.push(makeScopedDriveKey(rootFolderId, acc));
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORES.DRIVE_IDS, 'readwrite');
+    const store = tx.objectStore(STORES.DRIVE_IDS);
+    for (const key of keysToDelete) {
+      store.delete(key);
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
   });
 }
 
